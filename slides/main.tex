@@ -1,0 +1,566 @@
+\documentclass[aspectratio=169]{beamer}
+
+\usetheme{Madrid}
+\usecolortheme{default}
+
+\usepackage[utf8]{inputenc}
+\usepackage{graphicx}
+\usepackage{amsmath}
+\usepackage{xcolor}
+
+% Image folders
+\graphicspath{{figures/}{./}}
+
+% Colors
+\definecolor{poliblue}{RGB}{0,45,90}
+\setbeamercolor{structure}{fg=poliblue}
+\setbeamercolor{title}{fg=white,bg=poliblue}
+\setbeamercolor{frametitle}{fg=white,bg=poliblue}
+
+% Remove bottom-left author/title footer and navigation icons
+\setbeamertemplate{footline}{}
+\setbeamertemplate{navigation symbols}{}
+
+\title[FreeRTOS Task Isolation]{Breaking Task Isolation in FreeRTOS}
+\subtitle{Cybersecurity for Embedded Systems Project}
+\author{
+Erfan Taheri
+}
+\institute{Politecnico di Torino}
+\date{\today}
+
+\begin{document}
+
+% -------------------------------------------------
+\begin{frame}[plain]
+    \centering
+    \vfill
+
+    \includegraphics[height=2.2cm]{logo_poli_blu.png}
+
+    \vfill
+
+    {\color{poliblue}\rule{0.85\linewidth}{1.2pt}}\\[0.5cm]
+    {\LARGE\bfseries\color{poliblue} Breaking Task Isolation in FreeRTOS}\\[0.35cm]
+    {\large Cybersecurity for Embedded Systems Project}\\[0.5cm]
+    {\color{poliblue}\rule{0.85\linewidth}{1.2pt}}
+
+    \vfill
+
+    {\small Erfan Taheri}\\[0.5cm]
+    {\footnotesize\color{poliblue} Politecnico di Torino \quad\textbullet\quad Cybersecurity for Embedded Systems \quad\textbullet\quad \today}
+
+    \vfill
+\end{frame}
+
+% -------------------------------------------------
+
+\begin{frame}{Project Goal}
+\small
+
+\textbf{Goal:} demonstrate how task isolation can fail in FreeRTOS when tasks run without MPU protection.
+
+\vspace{0.35cm}
+
+\begin{itemize}
+    \item Target system: FreeRTOS on ARM Cortex-M3 using QEMU.
+    \item Threat model: one normal task is already compromised.
+    \item Core weakness: all tasks share the same address space.
+    \item Result: the attacker can read or modify stacks, TCBs, scheduler lists, and saved CPU contexts.
+\end{itemize}
+
+\vspace{0.35cm}
+
+\centering
+\Large
+\textbf{Logical task separation $\neq$ security isolation}
+\end{frame}
+
+% -------------------------------------------------
+
+\begin{frame}{Threat Model and Environment}
+\small
+
+\begin{columns}
+
+\column{0.5\textwidth}
+\textbf{Attacker assumptions}
+\begin{itemize}
+    \item Executes C code inside one task.
+    \item Can call FreeRTOS APIs.
+    \item Can read and write shared memory.
+    \item No debugger or physical access.
+    \item No kernel binary modification.
+\end{itemize}
+
+\column{0.5\textwidth}
+\textbf{Environment}
+\begin{itemize}
+    \item FreeRTOS
+    \item QEMU
+    \item ARM Cortex-M3
+    \item MPS2-AN385 board
+    \item MPU disabled / not used
+\end{itemize}
+
+\end{columns}
+
+\vspace{0.35cm}
+
+\centering
+\textbf{The attacker acts only from inside a FreeRTOS task.}
+\end{frame}
+
+% -------------------------------------------------
+
+\begin{frame}{Why the Attacks Work}
+\small
+
+\begin{itemize}
+    \item FreeRTOS tasks are separate scheduling units, but without MPU they are not separate memory domains.
+    \item Task stacks, scheduler lists, and TCBs are stored in ordinary RAM.
+    \item A \texttt{TaskHandle\_t} can be treated as a pointer to the corresponding TCB.
+    \item The TCB contains fields such as:
+    \begin{itemize}
+        \item \texttt{pxTopOfStack}: saved context location
+        \item \texttt{xStateListItem}: scheduler list membership
+        \item \texttt{uxPriority}: scheduling priority
+    \end{itemize}
+    \item If the attacker reaches these fields, it can affect scheduling, memory confidentiality, and execution flow.
+\end{itemize}
+\end{frame}
+
+% -------------------------------------------------
+
+\begin{frame}{Attack Roadmap}
+\small
+
+\begin{columns}
+
+\column{0.5\textwidth}
+\textbf{Before TCB discovery}
+\begin{itemize}
+    \item B1: Scheduler-list corruption
+    \item B2: Stack walking / memory dump
+    \item B3: Critical-section denial of service
+\end{itemize}
+
+\column{0.5\textwidth}
+\textbf{After TCB discovery}
+\begin{itemize}
+    \item A1: Priority manipulation and task deletion
+    \item A2: Stack dumping and register tampering
+    \item A3: Execution redirection
+    \item A4: System-state leak and hijack
+\end{itemize}
+
+\end{columns}
+
+\vspace{0.5cm}
+
+\centering
+\textbf{The attacks become more precise once TCB addresses are known.}
+\end{frame}
+
+% -------------------------------------------------
+
+\begin{frame}{TCB Discovery Methods}
+\small
+
+\textbf{Method 1: Scheduler-list walking}
+
+\begin{itemize}
+    \item Start from a known task handle.
+    \item Mirror the relevant part of FreeRTOS's private TCB layout.
+    \item Walk \texttt{List\_t} structures through \texttt{pxNext}.
+    \item Recover each task from the list item's \texttt{pvOwner} pointer.
+    \item Used in A1 and A2.
+\end{itemize}
+
+\vspace{0.25cm}
+
+\textbf{Method 2: Debug API leak}
+
+\begin{itemize}
+    \item Call \texttt{uxTaskGetSystemState()}.
+    \item Obtain task names and task handles.
+    \item Since handles point to TCBs, this leaks all TCB addresses.
+    \item Used in A4.
+\end{itemize}
+\end{frame}
+
+% -------------------------------------------------
+
+\begin{frame}{B1: Corrupting Scheduler List Items}
+\small
+
+\begin{columns}
+
+\column{0.48\textwidth}
+\textbf{Main idea}
+\begin{itemize}
+    \item Attacker and victim have the same priority.
+    \item FreeRTOS schedules them through a ready-list round-robin policy.
+    \item The attacker corrupts the ready-list \texttt{pxNext} pointer.
+    \item The scheduler repeatedly selects the attacker instead of the victim.
+\end{itemize}
+
+\vspace{0.2cm}
+
+\textbf{Impact}
+\begin{itemize}
+    \item Breaks scheduler fairness.
+    \item Starves the victim task.
+    \item Shows that kernel list metadata is writable from a task.
+\end{itemize}
+
+\column{0.52\textwidth}
+\centering
+\includegraphics[width=0.85\linewidth]{b1_before_attack.png}
+
+\vspace{0.15cm}
+{\scriptsize Before B1 attack}
+
+\vspace{0.2cm}
+
+\includegraphics[width=0.85\linewidth]{b1_after_attack.png}
+
+\vspace{0.15cm}
+{\scriptsize After B1 attack}
+
+\end{columns}
+\end{frame}
+
+% -------------------------------------------------
+\begin{frame}{B2: Dumping Another Task's Stack}
+\small
+
+\begin{columns}[c]
+
+\column{0.47\textwidth}
+\textbf{Main idea}
+\begin{itemize}
+    \item Victim stores local data on its stack.
+    \item Example secret: \texttt{Key\_GROUP15!}
+    \item Malicious task estimates nearby stack memory.
+    \item It walks memory word by word and prints raw values.
+\end{itemize}
+
+\vspace{0.2cm}
+
+\textbf{Observed result}
+\begin{itemize}
+    \item The secret appears as little-endian words:
+    \item \texttt{0x5f79654b} = \texttt{Key\_}
+    \item \texttt{0x554f5247} = \texttt{GROU}
+    \item \texttt{0x21353150} = \texttt{P15!}
+\end{itemize}
+
+\column{0.53\textwidth}
+\centering
+\begin{minipage}[c]{0.5\linewidth}\centering
+    \includegraphics[width=\linewidth,height=5.5cm,keepaspectratio]{task_log.png}\\[0.15cm]
+    {\scriptsize Victim task log}
+\end{minipage}\hfill
+\begin{minipage}[c]{0.46\linewidth}\centering
+    \includegraphics[width=\linewidth,height=6.5cm,keepaspectratio]{memory_dump.png}\\[0.15cm]
+    {\scriptsize Attacker memory dump}
+\end{minipage}
+
+\end{columns}
+\end{frame}
+
+
+% -------------------------------------------------
+
+\begin{frame}{B3: Critical-Section Denial of Service}
+\small
+
+\begin{columns}
+
+\column{0.48\textwidth}
+\textbf{Main idea}
+\begin{itemize}
+    \item A low-priority compromised task calls:
+    \[
+        \texttt{taskENTER\_CRITICAL()}
+    \]
+    \item Then it stays in an infinite loop.
+    \item SysTick is disabled.
+    \item The scheduler cannot perform context switches.
+\end{itemize}
+
+\vspace{0.2cm}
+
+\textbf{Why this is severe}
+\begin{itemize}
+    \item Even higher-priority tasks stop.
+    \item No TCB knowledge is needed.
+    \item No memory corruption is needed.
+\end{itemize}
+
+\column{0.52\textwidth}
+\centering
+\includegraphics[width=0.95\linewidth]{critical_section_dos.png}
+
+\vspace{0.15cm}
+{\scriptsize Normal tasks run first; after the critical section, the system freezes.}
+
+\end{columns}
+\end{frame}
+
+% -------------------------------------------------
+
+\begin{frame}{A1: Priority Manipulation and Task Deletion}
+\small
+
+\begin{columns}
+
+\column{0.48\textwidth}
+\textbf{Main idea}
+\begin{itemize}
+    \item First, attacker discovers TCBs through scheduler-list walking.
+    \item The recovered TCB pointers are reused as task handles.
+    \item High-priority tasks are demoted.
+    \item Selected tasks are deleted from the scheduler.
+\end{itemize}
+
+\vspace{0.2cm}
+
+\textbf{Observed result}
+\begin{itemize}
+    \item Important tasks lose priority.
+    \item Victim tasks stop executing.
+    \item Attacker continues running.
+\end{itemize}
+
+\column{0.52\textwidth}
+\centering
+\includegraphics[width=0.48\linewidth]{a1_before_attack.png}
+\hfill
+\includegraphics[width=0.48\linewidth]{a1_after_attack.png}
+
+\vspace{0.15cm}
+{\scriptsize Before and after priority manipulation / task deletion}
+
+\end{columns}
+\end{frame}
+
+% -------------------------------------------------
+
+\begin{frame}{A2: Stack Dumping and Register Tampering}
+\small
+
+\begin{columns}
+
+\column{0.48\textwidth}
+\textbf{Main idea}
+\begin{itemize}
+    \item Probe tasks force FreeRTOS to populate ready, delayed, overflow-delayed, and suspended lists.
+    \item Attacker raises its own priority to avoid preemption during scanning.
+    \item It walks the lists and recovers every TCB.
+    \item For each task, it reads \texttt{pxTopOfStack}.
+\end{itemize}
+
+\vspace{0.2cm}
+
+\textbf{Attack effect}
+\begin{itemize}
+    \item Dumps saved registers and stack data.
+    \item Overwrites saved register words.
+    \item Victims later resume with corrupted CPU state.
+\end{itemize}
+
+\column{0.52\textwidth}
+\centering
+% In the report this first file is named image.png.
+% Rename it if needed to avoid conflict with other screenshots.
+\includegraphics[width=0.48\linewidth]{image.png}
+\hfill
+\includegraphics[width=0.48\linewidth]{a2_after_tampering.png}
+
+\vspace{0.15cm}
+{\scriptsize Stack/register state before and after tampering}
+
+\end{columns}
+\end{frame}
+
+% -------------------------------------------------
+
+\begin{frame}{A3: Redirecting Victim Execution}
+\small
+
+\begin{columns}
+
+\column{0.48\textwidth}
+\textbf{Main idea}
+\begin{itemize}
+    \item Attacker locates the victim TCB.
+    \item It reads victim \texttt{pxTopOfStack}.
+    \item The saved stack frame contains the victim's saved PC and LR.
+    \item Attacker overwrites PC/LR with the address of a malicious function.
+\end{itemize}
+
+\vspace{0.2cm}
+
+\textbf{Observed result}
+\begin{itemize}
+    \item Victim no longer resumes at its original code.
+    \item It starts executing attacker-controlled code.
+    \item No victim source-code modification is needed.
+\end{itemize}
+
+\column{0.52\textwidth}
+\centering
+\includegraphics[width=0.85\linewidth]{a3_before_attack.png}
+
+\vspace{0.15cm}
+{\scriptsize Before A3 attack}
+
+\vspace{0.2cm}
+
+\includegraphics[width=0.85\linewidth]{a3_after_attack.png}
+
+\vspace{0.15cm}
+{\scriptsize After A3 attack}
+
+\end{columns}
+\end{frame}
+
+% -------------------------------------------------
+
+\begin{frame}{A4: System-State Leak and Hijack}
+\small
+
+\begin{columns}
+
+\column{0.48\textwidth}
+\textbf{Main idea}
+\begin{itemize}
+    \item Attacker calls \texttt{uxTaskGetSystemState()}.
+    \item The API returns task names and handles.
+    \item Handles reveal the TCB address of every task.
+    \item Then the attacker hijacks Task1 like in A3.
+\end{itemize}
+
+\vspace{0.2cm}
+
+\textbf{Why this is interesting}
+\begin{itemize}
+    \item It does not require a memory corruption bug.
+    \item A normal debug feature leaks internal task metadata.
+    \item Missing MPU turns the leak into a control-flow hijack.
+\end{itemize}
+
+\column{0.52\textwidth}
+\centering
+\includegraphics[width=0.95\linewidth]{system_state_leak.png}
+
+\vspace{0.15cm}
+{\scriptsize Full task table leak followed by victim hijack}
+
+\end{columns}
+\end{frame}
+
+% -------------------------------------------------
+
+\begin{frame}{Security Impact}
+\small
+
+\begin{columns}
+
+\column{0.33\textwidth}
+\centering
+\textbf{Confidentiality}
+
+\vspace{0.2cm}
+
+\begin{itemize}
+    \item Stack secrets leaked
+    \item Task names leaked
+    \item TCB addresses leaked
+    \item Saved registers leaked
+\end{itemize}
+
+\column{0.33\textwidth}
+\centering
+\textbf{Integrity}
+
+\vspace{0.2cm}
+
+\begin{itemize}
+    \item Priorities changed
+    \item Tasks deleted
+    \item Registers corrupted
+    \item PC/LR overwritten
+\end{itemize}
+
+\column{0.33\textwidth}
+\centering
+\textbf{Availability}
+
+\vspace{0.2cm}
+
+\begin{itemize}
+    \item Victim starved
+    \item Scheduler frozen
+    \item Tasks removed
+    \item System progress stopped
+\end{itemize}
+
+\end{columns}
+\end{frame}
+
+% -------------------------------------------------
+
+\begin{frame}{Why MPU Matters}
+\small
+
+\begin{itemize}
+    \item The attacks succeed because every task can access the same RAM.
+    \item Even if the attacker knows a TCB or stack address, an MPU can block dereferencing protected memory.
+    \item With proper MPU regions:
+    \begin{itemize}
+        \item task stacks can be isolated;
+        \item kernel data structures can be protected;
+        \item illegal reads/writes can trigger a memory fault;
+        \item TCB knowledge alone is not enough.
+    \end{itemize}
+\end{itemize}
+
+\vspace{0.5cm}
+
+\centering
+\Large
+\textbf{MPU turns task isolation from a convention into a hardware-enforced rule.}
+\end{frame}
+
+% -------------------------------------------------
+
+% -------------------------------------------------
+
+\begin{frame}{Conclusion}
+\small
+
+\begin{itemize}
+    \item We demonstrated multiple ways a compromised FreeRTOS task can break task isolation.
+    \item Before TCB discovery, the attacker can already corrupt scheduling, dump memory, or freeze the system.
+    \item After TCB discovery, the attacker can precisely manipulate priorities, delete tasks, tamper saved registers, and redirect execution.
+    \item The root cause is shared memory without hardware-enforced isolation.
+\end{itemize}
+
+\vspace{0.45cm}
+
+\centering
+\Large
+\textbf{FreeRTOS task separation without MPU is not a security boundary.}
+\end{frame}
+
+% -------------------------------------------------
+
+\begin{frame}
+\centering
+\Huge Questions?
+\end{frame}
+
+\end{document}
